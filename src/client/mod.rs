@@ -1443,6 +1443,21 @@ async fn run_client_loop(
                         "clipboard image paste trigger received, but local clipboard has no image"
                     );
                 }
+                if let Some(image) = local_image_path_drop(&data, is_remote_client) {
+                    info!(
+                        bytes = image.bytes.len(),
+                        extension = image.extension,
+                        "bridging local image path drop to remote server"
+                    );
+                    let msg = ClientMessage::ClipboardImage {
+                        extension: image.extension.to_owned(),
+                        data: image.bytes,
+                    };
+                    if let Err(e) = write_to_server(&mut write_stream, &msg) {
+                        return Err(ClientError::ConnectionLost(e));
+                    }
+                    continue;
+                }
                 let msg = ClientMessage::Input { data };
                 if let Err(e) = write_to_server(&mut write_stream, &msg) {
                     return Err(ClientError::ConnectionLost(e));
@@ -1787,6 +1802,72 @@ fn should_bridge_clipboard_image_paste(
     )
 }
 
+#[cfg(unix)]
+fn local_image_path_drop(
+    data: &[u8],
+    is_remote_client: bool,
+) -> Option<crate::platform::ClipboardImage> {
+    if !is_remote_client {
+        return None;
+    }
+
+    let path = local_image_path_from_drop(data)?;
+    let extension = supported_image_extension(&path)?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_CLIPBOARD_IMAGE_PAYLOAD as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_CLIPBOARD_IMAGE_PAYLOAD {
+        return None;
+    }
+
+    Some(crate::platform::ClipboardImage { bytes, extension })
+}
+
+#[cfg(unix)]
+fn local_image_path_from_drop(data: &[u8]) -> Option<std::path::PathBuf> {
+    const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
+    const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
+
+    let data = data
+        .strip_prefix(BRACKETED_PASTE_START)
+        .and_then(|inner| inner.strip_suffix(BRACKETED_PASTE_END))
+        .unwrap_or(data);
+    let text = std::str::from_utf8(data).ok()?.trim();
+    if text.is_empty() || text.contains('\n') || text.contains('\r') {
+        return None;
+    }
+    let text = strip_matching_quotes(text);
+    let path = std::path::PathBuf::from(text);
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(unix)]
+fn strip_matching_quotes(text: &str) -> &str {
+    if text.len() >= 2 {
+        let bytes = text.as_bytes();
+        if (bytes[0] == b'\'' && bytes[text.len() - 1] == b'\'')
+            || (bytes[0] == b'"' && bytes[text.len() - 1] == b'"')
+        {
+            return &text[1..text.len() - 1];
+        }
+    }
+    text
+}
+
+#[cfg(unix)]
+fn supported_image_extension(path: &std::path::Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("png"),
+        "jpg" | "jpeg" => Some("jpg"),
+        "gif" => Some("gif"),
+        "webp" => Some("webp"),
+        "bmp" => Some("bmp"),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Clipboard forwarding
 // ---------------------------------------------------------------------------
@@ -2118,6 +2199,64 @@ mod tests {
             true,
             Some(ctrl_v)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_image_path_drop_bridges_single_image_paths_for_remote_clients() {
+        let path = unique_test_path("png");
+        std::fs::write(&path, b"png-bytes").unwrap();
+
+        let plain = local_image_path_drop(path.to_string_lossy().as_bytes(), true).unwrap();
+        assert_eq!(plain.extension, "png");
+        assert_eq!(plain.bytes, b"png-bytes");
+
+        let bracketed = format!("\x1b[200~{}\x1b[201~", path.display());
+        let image = local_image_path_drop(bracketed.as_bytes(), true).unwrap();
+        assert_eq!(image.extension, "png");
+        assert_eq!(image.bytes, b"png-bytes");
+
+        let quoted = format!("\"{}\"\n", path.display());
+        let image = local_image_path_drop(quoted.as_bytes(), true).unwrap();
+        assert_eq!(image.extension, "png");
+        assert_eq!(image.bytes, b"png-bytes");
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_image_path_drop_ignores_ambiguous_or_non_image_input() {
+        let png = unique_test_path("png");
+        let txt = unique_test_path("txt");
+        std::fs::write(&png, b"png-bytes").unwrap();
+        std::fs::write(&txt, b"text").unwrap();
+
+        assert!(local_image_path_drop(png.to_string_lossy().as_bytes(), false).is_none());
+        assert!(local_image_path_drop(txt.to_string_lossy().as_bytes(), true).is_none());
+        assert!(local_image_path_drop(b"/tmp/does-not-exist.png", true).is_none());
+
+        let multiple = format!("{}\n{}", png.display(), png.display());
+        assert!(local_image_path_drop(multiple.as_bytes(), true).is_none());
+
+        let relative = std::path::Path::new("relative.png");
+        assert!(local_image_path_drop(relative.to_string_lossy().as_bytes(), true).is_none());
+
+        let _ = std::fs::remove_file(png);
+        let _ = std::fs::remove_file(txt);
+    }
+
+    #[cfg(unix)]
+    fn unique_test_path(extension: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "herdr-client-image-drop-{}-{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            extension
+        ))
     }
 
     #[test]
